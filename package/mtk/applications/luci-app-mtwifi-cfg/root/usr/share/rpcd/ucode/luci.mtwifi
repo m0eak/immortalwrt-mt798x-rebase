@@ -83,6 +83,9 @@ const methods = {
 		call: function(request) {
 			let ifname = mtwifi_scan_ifname(request.args?.device);
 
+			if (!ifname)
+				return { device: null, error: 'ApCli scan interface is unavailable' };
+
 			return {
 				device: ifname
 			};

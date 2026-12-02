@@ -37,6 +37,18 @@ msgstr "无线硬件加速"
 msgid "Wireless configuration error"
 msgstr "无线网络设置错误"
 
+msgid "Wireless scan failed. Please retry."
+msgstr "无线扫描失败，请重试。"
+
+msgid "Wireless scan failed. Refresh will retry."
+msgstr "无线扫描失败，刷新将自动重试。"
+
+msgid "Retry scan"
+msgstr "重试扫描"
+
+msgid "Start refresh"
+msgstr "开始刷新"
+
 msgid "At least one MBSSID needs to be reserved"
 msgstr "至少需要保留1个MBSSID"
 

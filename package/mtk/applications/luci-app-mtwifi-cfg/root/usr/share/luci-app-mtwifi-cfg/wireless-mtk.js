@@ -18,7 +18,7 @@ var callIwinfoScan = rpc.declare({
 	method: 'scan',
 	params: [ 'device' ],
 	nobatch: true,
-	expect: { results: [] }
+	reject: true
 });
 
 var callMtwifiScanDevice = rpc.declare({
@@ -26,6 +26,7 @@ var callMtwifiScanDevice = rpc.declare({
 	method: 'getScanName',
 	params: [ 'device' ],
 	nobatch: true,
+	reject: true,
 	expect: { device: '' }
 });
 
@@ -2973,6 +2974,7 @@ return view.extend({
 		};
 
 		s.handleScan = function(radioDev, ev) {
+			this.stopScanSession();
 			var table = E('table', { 'class': 'table' }, [
 				E('tr', { 'class': 'tr table-titles' }, [
 					E('th', { 'class': 'th col-2 middle center' }, _('Signal')),
@@ -2991,11 +2993,13 @@ return view.extend({
 				'style': 'display:none',
 				'data-state': 'stop'
 			}, _('Stop refresh'));
+			var status = E('p', { 'class': 'alert-message', 'style': 'display:none' });
 
 			cbi_update_table(table, [], E('em', { class: 'spinning' }, _('Starting wireless scan...')));
 
 			var md = ui.showModal(_('Join Network: Wireless Scan'), [
 				table,
+				status,
 				E('div', { 'class': 'right' }, [
 					stop,
 					' ',
@@ -3009,30 +3013,85 @@ return view.extend({
 			md.style.maxWidth = '90%';
 			md.style.maxHeight = 'none';
 
-			this.pollFn = L.bind(this.handleScanRefresh, this, radioDev, {}, table, stop);
+			this.scanState = {
+				radioDev: radioDev,
+				cache: {},
+				table: table,
+				stop: stop,
+				status: status,
+				hasScanned: false,
+				failures: 0,
+				inFlight: false
+			};
+			this.startScanRefresh();
+		};
 
+		s.stopScanSession = function() {
+			this.scanSession = (this.scanSession || 0) + 1;
+			if (this.pollFn)
+				poll.remove(this.pollFn);
+			this.pollFn = null;
+			if (this.scanState)
+				this.scanState.inFlight = false;
+		};
+
+		s.startScanRefresh = function() {
+			var state = this.scanState,
+				scanSession = this.scanSession = (this.scanSession || 0) + 1;
+
+			if (!state)
+				return;
+
+			state.failures = 0;
+			this.pollFn = L.bind(this.handleScanRefresh, this, state, scanSession);
 			poll.add(this.pollFn, 15);
 			poll.start();
 		};
 
-		s.handleScanRefresh = function(radioDev, scanCache, table, stop) {
-			var scan = (radioDev.get('type') == 'mtwifi')
-				? callMtwifiScanDevice(radioDev.getName()).then(function(device) {
-					return device ? callIwinfoScan(device) : [];
-				})
-				: radioDev.getScanList();
+		s.handleScanRefresh = function(state, scanSession) {
+			var self = this;
+
+			if (scanSession != this.scanSession || state.inFlight || this.scanRequestInFlight)
+				return Promise.resolve();
+
+			state.inFlight = true;
+			this.scanRequestInFlight = true;
+			var scan = Promise.resolve().then(function() {
+				if (state.radioDev.get('type') != 'mtwifi')
+					return state.radioDev.getScanList();
+
+				return callMtwifiScanDevice(state.radioDev.getName()).then(function(ifname) {
+					if (scanSession != self.scanSession)
+						return Promise.reject(new Error('Wireless scan session ended'));
+					if (!ifname || typeof(ifname) != 'string')
+						throw new Error('No mtwifi scan interface is available');
+					return callIwinfoScan(ifname).then(function(response) {
+						if (!response || !Array.isArray(response.results))
+							throw new Error('Invalid wireless scan response');
+						return response.results;
+					});
+				});
+			});
 
 			return scan.then(L.bind(function(results) {
-				var rows = [];
+				if (scanSession != this.scanSession)
+					return;
+				if (!Array.isArray(results))
+					throw new Error('Invalid wireless scan response');
 
-				for (var i = 0; i < results.length; i++)
-					scanCache[results[i].bssid] = results[i];
+				var rows = [], scanResults = [];
+				state.status.textContent = '';
+				state.status.style.display = 'none';
 
-				for (var k in scanCache)
-					if (scanCache[k].stale)
-						results.push(scanCache[k]);
+				for (var i = 0; i < results.length; i++) {
+					results[i].stale = false;
+					state.cache[results[i].bssid] = results[i];
+				}
 
-				results.sort(function(a, b) {
+				for (var k in state.cache)
+					scanResults.push(state.cache[k]);
+
+				scanResults.sort(function(a, b) {
 					var diff = (b.quality - a.quality) || (a.channel - b.channel);
 
 					if (diff)
@@ -3049,8 +3108,8 @@ return view.extend({
 						return 1;
 				});
 
-				for (var i = 0; i < results.length; i++) {
-					var res = results[i],
+				for (var i = 0; i < scanResults.length; i++) {
+					var res = scanResults[i],
 					    qv = res.quality || 0,
 					    qm = res.quality_max || 0,
 					    q = (qv > 0 && qm > 0) ? Math.floor((100 / qm) * qv) : 0,
@@ -3065,18 +3124,44 @@ return view.extend({
 						E('span', { 'style': s }, '%h'.format(network.formatWifiEncryption(res.encryption))),
 						E('div', { 'class': 'right' }, E('button', {
 							'class': 'cbi-button cbi-button-action important',
-							'click': ui.createHandlerFn(this, 'handleJoin', radioDev, res)
+							'click': ui.createHandlerFn(this, 'handleJoin', state.radioDev, res)
 						}, _('Join Network')))
 					]);
 
 					res.stale = true;
 				}
 
-				cbi_update_table(table, rows);
+				cbi_update_table(state.table, rows);
+				state.hasScanned = true;
+				state.failures = 0;
 
-				stop.disabled = false;
-				stop.style.display = '';
-				stop.classList.remove('spinning');
+				state.stop.disabled = false;
+				state.stop.style.display = '';
+				state.stop.classList.remove('spinning');
+			}, this)).catch(L.bind(function() {
+				if (scanSession != this.scanSession)
+					return;
+
+				state.failures++;
+				if (!state.hasScanned || state.failures >= 3) {
+					this.stopScanSession();
+					if (!state.hasScanned)
+						cbi_update_table(state.table, [], E('em', {}, _('Wireless scan failed. Please retry.')));
+					state.status.textContent = state.hasScanned
+						? _('Wireless scan failed. Please retry.') : '';
+					state.status.style.display = state.hasScanned ? '' : 'none';
+					state.stop.firstChild.data = _('Retry scan');
+					state.stop.setAttribute('data-state', 'start');
+				} else {
+					state.status.textContent = _('Wireless scan failed. Refresh will retry.');
+					state.status.style.display = '';
+				}
+				state.stop.disabled = false;
+				state.stop.style.display = '';
+				state.stop.classList.remove('spinning');
+			}, this)).finally(L.bind(function() {
+				state.inFlight = false;
+				this.scanRequestInFlight = false;
 			}, this));
 		};
 
@@ -3084,12 +3169,16 @@ return view.extend({
 			var btn = ev.currentTarget;
 
 			if (btn.getAttribute('data-state') == 'stop') {
-				poll.remove(this.pollFn);
+				this.stopScanSession();
+				if (this.scanState) {
+					this.scanState.status.textContent = '';
+					this.scanState.status.style.display = 'none';
+				}
 				btn.firstChild.data = _('Start refresh');
 				btn.setAttribute('data-state', 'start');
 			}
 			else {
-				poll.add(this.pollFn);
+				this.startScanRefresh();
 				btn.firstChild.data = _('Stop refresh');
 				btn.setAttribute('data-state', 'stop');
 				btn.classList.add('spinning');
@@ -3098,6 +3187,8 @@ return view.extend({
 		};
 
 		s.handleScanAbort = function(ev) {
+			this.stopScanSession();
+			this.scanState = null;
 			var md = dom.parent(ev.target, 'div[aria-modal="true"]');
 			if (md) {
 				md.style.maxWidth = '';
@@ -3105,9 +3196,6 @@ return view.extend({
 			}
 
 			ui.hideModal();
-			poll.remove(this.pollFn);
-
-			this.pollFn = null;
 		};
 
 		s.handleMloStaJoinConfirm = function(bss, form, ev) {
@@ -3293,7 +3381,8 @@ return view.extend({
 		};
 
 		s.handleJoin = function(radioDev, bss, ev) {
-			poll.remove(this.pollFn);
+			this.stopScanSession();
+			this.scanState = null;
 
 			var m2 = new form.Map('wireless'),
 			    s2 = m2.section(form.NamedSection, '_new_'),
