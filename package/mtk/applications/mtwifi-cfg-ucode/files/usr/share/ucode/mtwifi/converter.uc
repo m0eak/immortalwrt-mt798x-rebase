@@ -172,6 +172,36 @@ function calc_bandwidth(htmode, noscan) {
 	return res;
 }
 
+/**
+ * Pick a legal initial channel when a STA radio cannot use AP ACS.
+ * The region IDs and first channels mirror rt_channel.c.
+ */
+function initial_channel(band, region) {
+	if (band == "2g") return "1";
+
+	if (band == "6g") {
+		switch (region) {
+		case 2: return "97";
+		case 3: return "117";
+		case 4: return "189";
+		default: return "1";
+		}
+	}
+
+	let has_36 = region in [ 0, 1, 2, 6, 7, 9, 10, 11, 12, 13, 14, 17, 18, 20, 21, 23, 25, 26 ];
+	let has_149 = region in [ 0, 3, 4, 5, 7, 9, 10, 11, 13, 14, 15, 16, 17, 19, 20, 21, 25, 26, 27 ];
+	if (has_36) return "36";
+	if (has_149) return "149";
+
+	switch (region) {
+	case 8: return "52";
+	case 22:
+	case 24: return "100";
+	case 28: return null;
+	default: return "36";
+	}
+}
+
 // ==========================================
 // UCI config => DAT config
 // ==========================================
@@ -193,6 +223,13 @@ export function convert(uci_cfg) {
 	let dat = {};
 	let conf = uci_cfg.config;
 	let ifaces = uci_cfg.interfaces;
+	let has_ap = false;
+
+	for (let k, iface in ifaces) {
+		if (iface.config.mode == "ap") {
+			has_ap = true;
+		}
+	}
 
 	// BssidNum is the MBSSID slot capacity used by cfg80211 add_virtual_intf.
 	// Keep it stable so hostapd can add/remove ext BSS without module reload.
@@ -222,24 +259,35 @@ export function convert(uci_cfg) {
 			dat.MldGroup = set_indexed_value(dat.MldGroup || "", i, "0");
 	}
 
-	// Channel, check auto or not
-	if (conf.channel == "auto") {
+	// CountryRegion code
+	let regions = defs.COUNTRY_REGIONS[conf.country] || [1, 0];
+	if (conf.country && length(conf.country) == 2) {
+		dat.CountryCode = conf.country;
+		if (conf.band == "2g") {
+			dat.CountryRegion = regions[0];
+		} else if (conf.band != "2g") {
+			dat.CountryRegionABand = regions[1];
+		}
+	}
+
+	// Channel, check auto or not. AP radios retain ACS; non-AP radios start
+	// on a channel present in their configured driver region table.
+	if (conf.channel == "auto" && has_ap) {
 		dat.AutoChannelSelect = "3";
 		dat.Channel = "0";
+	} else if (conf.channel == "auto") {
+		dat.AutoChannelSelect = "0";
+		let region = (conf.band == "2g") ? regions[0] : regions[1];
+		if (conf.band == "6g" && (region < 0 || region > 7))
+			region = 0;
+		// An enabled radio with no enabled VIF also gets a legal deterministic
+		// channel rather than a stale hard-coded band default.
+		dat.Channel = initial_channel(conf.band, region);
+		if (dat.Channel == null)
+			die(`No enumerable initial channel for ${conf.band} region ${region}`);
 	} else {
 		dat.AutoChannelSelect = "0";
 		dat.Channel = conf.channel;
-	}
-
-	// CountryRegion code
-	if (conf.country && length(conf.country) == 2) {
-		dat.CountryCode = conf.country;
-		let regions = defs.COUNTRY_REGIONS[conf.country] || [1, 0];
-		if (conf.band == "2g") {
-			dat.CountryRegion = regions[0];
-		} else {
-			dat.CountryRegionABand = regions[1];
-		}
 	}
 
 	// TXPower
@@ -346,6 +394,9 @@ export function convert(uci_cfg) {
 
 	// set default AP cfgs
 	for (let k, v in defs.AP_CFGS) {
+		if (k == "WirelessMode" && !has_ap)
+			continue;
+
 		let default_str = "";
 		for (let i = 0; i < bssid_count; i++) {
 			default_str = set_indexed_value(default_str, i, v);
