@@ -1,0 +1,346 @@
+Subject: [PATCH] mt_wifi7: reject cfg80211 scans before publishing requests
+
+Validate inputs, prepare the channel list and Extra IE locally before publishing
+the global request slot, eliminating unlocked reads of that slot during setup.
+Return negative errno on early rejection, while retaining the AP synchronous
+scan completion special case in CHAN_SILENCE_MODE.
+---
+--- a/mt_wifi/os/linux/cfg80211/cfg80211drv.c
++++ b/mt_wifi/os/linux/cfg80211/cfg80211drv.c
+@@ -310,7 +310,8 @@
+ 		break;
+ 
+ 	case CMD_RTPRIV_IOCTL_80211_EXTRA_IES_SET:
+-		CFG80211DRV_OpsScanExtraIesSet(pAd);
++		if (CFG80211DRV_OpsScanExtraIesSet(pAd) != TRUE)
++			return NDIS_STATUS_FAILURE;
+ 		break;
+ 
+ 	case CMD_RTPRIV_IOCTL_80211_CHANNEL_LOCK:
+@@ -3485,8 +3486,24 @@
+ 	RT_CMD_STA_IOCTL_SCAN scan_cmd;
+ 	CHAR staIndex, apIndex;
+ 	UCHAR ssid[32] = {0};
+-	struct mt_cfg80211_vndr_ctrl *ctrl_data = (struct mt_cfg80211_vndr_ctrl *)ctrl_data_;
+-	UINT iftype = ctrl_data->uint_val;
++	struct mt_cfg80211_vndr_ctrl *ctrl_data =
++		(struct mt_cfg80211_vndr_ctrl *)ctrl_data_;
++	struct cfg80211_scan_request *scan_req;
++	INT32 *pChanList = NULL;
++#ifdef CONFIG_STA_SUPPORT
++	UCHAR *pExtraIe = NULL;
++#endif
++	UINT32 idx, ch_cnt = 0;
++	UINT8 band;
++#ifdef CONFIG_STA_SUPPORT
++	UINT ie_len;
++#endif
++	UINT iftype;
++
++	if (!ctrl_data || !ctrl_data->data)
++		return -EINVAL;
++	scan_req = ctrl_data->data;
++	iftype = ctrl_data->uint_val;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_NOTICE,
+ 		"80211> ==> iftype = %d\n", iftype);
+@@ -3495,164 +3512,186 @@
+ 		RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS))
+ 		return -ENETDOWN;
+ 
+-	pCfg80211_CB = pAd->pCfg80211_CB;
+-	NdisAcquireSpinLock(&pCfg80211_CB->scan_notify_lock);
+-	if (pCfg80211_CB->pCfg80211_ScanReq) {
+-		NdisReleaseSpinLock(&pCfg80211_CB->scan_notify_lock);
+-		return -EBUSY;
+-	}
+-	pCfg80211_CB->pCfg80211_ScanReq = ctrl_data->data;
+-	NdisReleaseSpinLock(&pCfg80211_CB->scan_notify_lock);
+ 	apIndex = wdev->func_idx;
+ 	staIndex = wdev->func_idx;
+ 	if (iftype == NL80211_IFTYPE_STATION) {
+-		if (staIndex != WDEV_NOT_FOUND) {
+-			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+-				"Scan Request for Apcli i/f proceed for scanning\n");
+-		} else {
+-			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-				"Invaliad APCLI index i/f end scan\n");
+-			CFG80211OS_ScanEnd(pAd, TRUE);
+-			return 0;
+-		}
++		if (staIndex == WDEV_NOT_FOUND)
++			return -EINVAL;
++		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
++			"Scan Request for Apcli i/f proceed for scanning\n");
+ 	} else if (iftype == NL80211_IFTYPE_AP) {
+-		if (apIndex != WDEV_NOT_FOUND) {
+-			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+-				"Scan Request for AP i/f proceed for scanning\n");
+-		} else {
+-			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-				"Invaliad Ap index, i/f end Scan.\n");
+-			CFG80211OS_ScanEnd(pAd, TRUE);
+-			return 0;
+-		}
++		if (apIndex == WDEV_NOT_FOUND)
++			return -EINVAL;
++		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
++			"Scan Request for AP i/f proceed for scanning\n");
+ 	} else {
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-			"Invaliad interface type, i/f end Scan, interface type=%d.\n",
+-			iftype);
+-		CFG80211OS_ScanEnd(pAd, TRUE);
+-		return 0;
++			"Invalid interface type for scan: %d\n", iftype);
++		return -EINVAL;
+ 	}
+ 
+-	MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+-		"========================================================================\n");
+-
+-	/* Driver ICOTL Sanity Check */
+ 	if (RTMP_DRIVER_IOCTL_SANITY_CHECK(pAd, NULL) != NDIS_STATUS_SUCCESS) {
+-		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR, "80211> Network is down!\n");
+-		CFG80211OS_ScanEnd(pAd, TRUE);
+-		return 0;
++		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
++			"80211> Network is down!\n");
++		return -ENETDOWN;
+ 	}
+ 
+-	/*do dfs cac check for 5G band*/
+ #ifdef MT_DFS_SUPPORT
+ 	if (wlan_config_get_ch_band(wdev) == CMD_CH_BAND_5G) {
+ 		struct DOT11_H *pDot11h = &pAd->Dot11_H;
+ 
+-		if (pDot11h && (pDot11h->ChannelMode == CHAN_SILENCE_MODE)) {
++		if (pDot11h->ChannelMode == CHAN_SILENCE_MODE) {
+ 			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+-			"still in silence mode, can not trigger scan\n");
+-			CFG80211OS_ScanEnd(pAd, TRUE);
+-			return 0;
++				"still in silence mode, can not trigger scan\n");
++			if (iftype == NL80211_IFTYPE_AP) {
++				pCfg80211_CB = pAd->pCfg80211_CB;
++				NdisAcquireSpinLock(&pCfg80211_CB->scan_notify_lock);
++				if (pCfg80211_CB->pCfg80211_ScanReq != NULL) {
++					NdisReleaseSpinLock(&pCfg80211_CB->scan_notify_lock);
++					return -EBUSY;
++				}
++				pCfg80211_CB->pCfg80211_ScanReq = scan_req;
++				NdisReleaseSpinLock(&pCfg80211_CB->scan_notify_lock);
++				CFG80211OS_ScanEnd(pAd, TRUE);
++				return 0;
++			}
++			return -EBUSY;
++		}
++	}
++#endif
++
++	if (scan_req->n_channels == 0)
++		return -EINVAL;
++
++	pCfg80211_CB = pAd->pCfg80211_CB;
++#ifdef CONFIG_STA_SUPPORT
++	ie_len = scan_req->ie_len;
++#endif
++	os_alloc_mem(NULL, (UCHAR **)&pChanList,
++		sizeof(*pChanList) * scan_req->n_channels);
++	if (pChanList == NULL) {
++		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
++			"Alloc channel list memory fail\n");
++		return -ENOMEM;
++	}
++	os_zero_mem(pChanList, sizeof(*pChanList) * scan_req->n_channels);
++	for (idx = 0; idx < scan_req->n_channels; idx++) {
++		band = scan_req->channels[idx]->band;
++		if ((WMODE_CAP_2G(wdev->PhyMode) && band == NL80211_BAND_2GHZ) ||
++			(WMODE_CAP_5G(wdev->PhyMode) && band == NL80211_BAND_5GHZ) ||
++			(WMODE_CAP_6G(wdev->PhyMode) && band == NL80211_BAND_6GHZ)) {
++			pChanList[ch_cnt++] = ieee80211_frequency_to_channel(
++				scan_req->channels[idx]->center_freq);
++			MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG,
++				"%d,", pChanList[ch_cnt - 1]);
++		}
++	}
++	MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG, "\n");
++	if (ch_cnt == 0) {
++		os_free_mem(pChanList);
++		return -EINVAL;
++	}
++
++#ifdef CONFIG_STA_SUPPORT
++	if (ie_len > 0) {
++		os_alloc_mem(NULL, &pExtraIe, ie_len);
++		if (pExtraIe == NULL) {
++			os_free_mem(pChanList);
++			return -ENOMEM;
+ 		}
++		NdisCopyMemory(pExtraIe, scan_req->ie, ie_len);
+ 	}
+ #endif
+ 
+ 	if (!TakeChannelOpChargeByBand(pAd, 0, CH_OP_OWNER_SCAN, FALSE)) {
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-		"TakeChannelOpCharge fail for SCAN!!\n");
+-		CFG80211OS_ScanEnd(pAd, TRUE);
+-		return 0;
++			"TakeChannelOpCharge fail for SCAN!!\n");
++		os_free_mem(pChanList);
++#ifdef CONFIG_STA_SUPPORT
++		if (pExtraIe)
++			os_free_mem(pExtraIe);
++#endif
++		return -EBUSY;
+ 	}
+ 
+ 	if (RTMP_DRIVER_80211_SCAN(pAd, iftype) != NDIS_STATUS_SUCCESS) {
+ 		MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-			"\n\n\n\n\n80211> BUSY - SCANNING\n\n\n\n\n");
+-		CFG80211OS_ScanEnd(pAd, TRUE);
++			"80211> BUSY - SCANNING\n");
++		os_free_mem(pChanList);
++#ifdef CONFIG_STA_SUPPORT
++		if (pExtraIe)
++			os_free_mem(pExtraIe);
++#endif
+ 		ReleaseChannelOpChargeByBand(pAd, 0, CH_OP_OWNER_SCAN);
+-		return 0;
++		return -EBUSY;
+ 	}
+ 
+-	if (pCfg80211_CB->pCfg80211_ScanReq->ie_len != 0) {
+-		MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+-			"80211> ExtraIEs Not Null in ProbeRequest from upper layer...\n");
+-		RTMP_DRIVER_80211_SCAN_EXTRA_IE_SET(pAd);
+-	} else
+-		MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+-			"80211> ExtraIEs Null in ProbeRequest from upper layer...\n");
+-	MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG,
+-		"80211> Num %d of SSID from upper layer...\n",
+-		pCfg80211_CB->pCfg80211_ScanReq->n_ssids);
+-
+-	/* Set Channel List for this Scan Action */
+-	MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG,
+-		"80211> [%d] Channels In ProbeRequest.\n",
+-		pCfg80211_CB->pCfg80211_ScanReq->n_channels);
+-
+-	if (pCfg80211_CB->pCfg80211_ScanReq->n_channels > 0) {
+-		INT32 *pChanList;
+-		UINT32  idx, ch_cnt = 0;
+-		UINT8 band;
+-
+-		os_alloc_mem(NULL, (UCHAR **)&pChanList,
+-			sizeof(UINT32) * pCfg80211_CB->pCfg80211_ScanReq->n_channels);
+-
+-		if (pChanList == NULL) {
+-			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-				"Alloc memory fail\n");
+-			CFG80211OS_ScanEnd(pAd, TRUE);
+-			ReleaseChannelOpChargeByBand(pAd, 0, CH_OP_OWNER_SCAN);
+-			return 0;
+-		}
+-		os_zero_mem((PVOID) pChanList,
+-			sizeof(UINT32) * (pCfg80211_CB->pCfg80211_ScanReq->n_channels));
+-		for (idx = 0; idx < pCfg80211_CB->pCfg80211_ScanReq->n_channels; idx++) {
+-			band = pCfg80211_CB->pCfg80211_ScanReq->channels[idx]->band;
+-			if ((WMODE_CAP_2G(wdev->PhyMode) && band == NL80211_BAND_2GHZ) ||
+-				(WMODE_CAP_5G(wdev->PhyMode) && band == NL80211_BAND_5GHZ) ||
+-				(WMODE_CAP_6G(wdev->PhyMode) && band == NL80211_BAND_6GHZ)) {
+-				pChanList[ch_cnt++] =
+-					ieee80211_frequency_to_channel(
+-					pCfg80211_CB->pCfg80211_ScanReq->channels[idx]->center_freq);
+-				MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG,
+-					"%d,", pChanList[ch_cnt-1]);
+-			}
+-		}
+-
+-		MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG, "\n");
+-		RTMP_DRIVER_80211_SCAN_CHANNEL_LIST_SET(pAd, pChanList, ch_cnt);
+-
+-		if (pChanList)
+-			os_free_mem(pChanList);
+-	} else {
+-		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-				"no channel list for SCAN!!\n");
+-		CFG80211OS_ScanEnd(pAd, TRUE);
++	if (RTMP_DRIVER_80211_SCAN_CHANNEL_LIST_SET(pAd, pChanList, ch_cnt) !=
++		NDIS_STATUS_SUCCESS) {
++		os_free_mem(pChanList);
++#ifdef CONFIG_STA_SUPPORT
++		if (pExtraIe)
++			os_free_mem(pExtraIe);
++#endif
++		pAd->cfg80211_ctrl.FlgCfg80211Scanning = FALSE;
+ 		ReleaseChannelOpChargeByBand(pAd, 0, CH_OP_OWNER_SCAN);
+-		return 0;
++		return -ENOMEM;
+ 	}
++	os_free_mem(pChanList);
++
++#ifdef CONFIG_STA_SUPPORT
++	if (pAd->cfg80211_ctrl.pExtraIe)
++		os_free_mem(pAd->cfg80211_ctrl.pExtraIe);
++	pAd->cfg80211_ctrl.pExtraIe = pExtraIe;
++	pAd->cfg80211_ctrl.ExtraIeLen = ie_len;
++#endif
+ 
+ 	memset(&scan_cmd, 0, sizeof(RT_CMD_STA_IOCTL_SCAN));
+ 	memset(ssid, 0, sizeof(ssid));
+-
+-	if (pCfg80211_CB->pCfg80211_ScanReq->n_ssids && pCfg80211_CB->pCfg80211_ScanReq->ssids) {
+-		scan_cmd.SsidLen = pCfg80211_CB->pCfg80211_ScanReq->ssids->ssid_len;
++	if (scan_req->n_ssids && scan_req->ssids) {
++		scan_cmd.SsidLen = scan_req->ssids->ssid_len;
+ 		if ((scan_cmd.SsidLen > 0) && (scan_cmd.SsidLen <= sizeof(ssid)))
+-			memcpy(ssid, pCfg80211_CB->pCfg80211_ScanReq->ssids->ssid, scan_cmd.SsidLen);
++			memcpy(ssid, scan_req->ssids->ssid, scan_cmd.SsidLen);
+ 		scan_cmd.pSsid = ssid;
+ 	}
+-
+-	scan_cmd.duration = pCfg80211_CB->pCfg80211_ScanReq->duration;
++	scan_cmd.duration = scan_req->duration;
+ 	scan_cmd.ScanType = SCAN_ACTIVE;
+-	if (iftype == NL80211_IFTYPE_STATION) {
++	if (iftype == NL80211_IFTYPE_STATION)
+ 		scan_cmd.StaIndex = staIndex;
++	else
++		scan_cmd.ApIndex = apIndex;
++
++	NdisAcquireSpinLock(&pCfg80211_CB->scan_notify_lock);
++	if (pCfg80211_CB->pCfg80211_ScanReq != NULL) {
++		NdisReleaseSpinLock(&pCfg80211_CB->scan_notify_lock);
++		if (pAd->cfg80211_ctrl.pCfg80211ChanList != NULL) {
++			os_free_mem(pAd->cfg80211_ctrl.pCfg80211ChanList);
++			pAd->cfg80211_ctrl.pCfg80211ChanList = NULL;
++		}
++		pAd->cfg80211_ctrl.Cfg80211ChanListLen = 0;
++		pAd->cfg80211_ctrl.Cfg80211CurChanIndex = 0;
++#ifdef CONFIG_STA_SUPPORT
++		if (pAd->cfg80211_ctrl.pExtraIe) {
++			os_free_mem(pAd->cfg80211_ctrl.pExtraIe);
++			pAd->cfg80211_ctrl.pExtraIe = NULL;
++		}
++		pAd->cfg80211_ctrl.ExtraIeLen = 0;
++#endif
++		pAd->cfg80211_ctrl.FlgCfg80211Scanning = FALSE;
++		ReleaseChannelOpChargeByBand(pAd, 0, CH_OP_OWNER_SCAN);
++		return -EBUSY;
++	}
++	pCfg80211_CB->pCfg80211_ScanReq = scan_req;
++	NdisReleaseSpinLock(&pCfg80211_CB->scan_notify_lock);
++
++	if (iftype == NL80211_IFTYPE_STATION) {
+ 		RTMP_DRIVER_80211_APCLI_SCAN(pAd, &scan_cmd);
+ 		MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG,
+ 			"Into RTMP_DRIVER_80211_APCLI_SCAN\n");
+ 	} else {
+-		scan_cmd.ApIndex = apIndex;
++		RTMP_DRIVER_80211_AP_SCAN(pAd, &scan_cmd);
+ 		MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_DEBUG,
+ 			"Into RTMP_DRIVER_80211_AP_SCAN\n");
+-		RTMP_DRIVER_80211_AP_SCAN(pAd, &scan_cmd);
+ 	}
+ 	return 0;
+ }
